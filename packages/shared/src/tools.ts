@@ -613,6 +613,11 @@ export const TOOL_SCHEMAS: Tool[] = [
           description:
             'When true, captures response body using Debugger API (default: false). Only use when you need to inspect response content.',
         },
+        saveRequestsToFile: {
+          type: 'boolean',
+          description:
+            'When true and action="stop", saves captured response bodies into a JSONL file in the system temp directory (default: false).',
+        },
         url: {
           type: 'string',
           description:

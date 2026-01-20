@@ -430,10 +430,14 @@ export function connectNativeHost(port: number = NATIVE_HOST.DEFAULT_PORT): bool
       } else if (message.type === NativeMessageType.ERROR_FROM_NATIVE_HOST) {
         console.error('Error from native host:', message.payload?.message || 'Unknown error');
       } else if (message.type === 'file_operation_response') {
-        // Forward file operation response back to the requesting tool
-        chrome.runtime.sendMessage(message).catch(() => {
-          // Ignore if no listeners
-        });
+        // First try internal pending operations (for same-context calls)
+        const handled = handleFileOperationResponse(message);
+        if (!handled) {
+          // Forward file operation response back to the requesting tool (for cross-context calls)
+          chrome.runtime.sendMessage(message).catch(() => {
+            // Ignore if no listeners
+          });
+        }
       }
     });
 
@@ -615,13 +619,128 @@ export const initNativeHostListener = () => {
 
     // Forward file operation messages to native host
     if (message.type === 'forward_to_native' && message.message) {
-      if (nativePort) {
-        nativePort.postMessage(message.message);
-        sendResponse({ success: true });
-      } else {
-        sendResponse({ success: false, error: 'Native host not connected' });
-      }
+      (async () => {
+        const requestId = message.message?.requestId;
+        const replyFailure = (error: string) => {
+          if (requestId) {
+            chrome.runtime
+              .sendMessage({
+                type: 'file_operation_response',
+                responseToRequestId: requestId,
+                payload: { success: false, error },
+              })
+              .catch(() => {
+                // Ignore if no listeners
+              });
+          }
+          sendResponse({ success: false, error });
+        };
+
+        if (!nativePort) {
+          const connected = await ensureNativeConnected('forward_to_native');
+          if (!connected || !nativePort) {
+            replyFailure('Native host not connected');
+            return;
+          }
+        }
+
+        try {
+          nativePort.postMessage(message.message);
+          sendResponse({ success: true });
+        } catch (error) {
+          replyFailure(error instanceof Error ? error.message : String(error));
+        }
+      })();
       return true;
     }
   });
 };
+
+/**
+ * Pending file operation callbacks (for internal background script calls)
+ */
+const pendingFileOperations = new Map<
+  string,
+  {
+    resolve: (result: {
+      success: boolean;
+      filePath?: string;
+      fileName?: string;
+      error?: string;
+    }) => void;
+    timeoutId: ReturnType<typeof setTimeout>;
+  }
+>();
+
+/**
+ * Post a message to native host directly (for internal background script use).
+ * This bypasses chrome.runtime.sendMessage which doesn't work within the same context.
+ */
+export async function postMessageToNative(message: {
+  type: string;
+  requestId?: string;
+  payload?: any;
+}): Promise<{ success: boolean; filePath?: string; fileName?: string; error?: string }> {
+  if (!nativePort) {
+    const connected = await ensureNativeConnected('postMessageToNative');
+    if (!connected || !nativePort) {
+      return { success: false, error: 'Native host not connected' };
+    }
+  }
+
+  const requestId = message.requestId;
+  if (!requestId) {
+    // No request ID means fire-and-forget
+    try {
+      nativePort.postMessage(message);
+      return { success: true };
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  // With request ID, wait for response
+  return new Promise((resolve) => {
+    const timeoutId = setTimeout(() => {
+      pendingFileOperations.delete(requestId);
+      resolve({ success: false, error: 'Native operation timed out' });
+    }, 30000);
+
+    pendingFileOperations.set(requestId, { resolve, timeoutId });
+
+    try {
+      nativePort!.postMessage(message);
+    } catch (error) {
+      clearTimeout(timeoutId);
+      pendingFileOperations.delete(requestId);
+      resolve({ success: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+}
+
+/**
+ * Handle file operation response for internal calls
+ */
+export function handleFileOperationResponse(message: {
+  responseToRequestId: string;
+  payload?: { success?: boolean; filePath?: string; fileName?: string; error?: string };
+  error?: string;
+}): boolean {
+  const requestId = message.responseToRequestId;
+  const pending = pendingFileOperations.get(requestId);
+  if (!pending) return false;
+
+  clearTimeout(pending.timeoutId);
+  pendingFileOperations.delete(requestId);
+
+  const payload = message.payload || {};
+  if (payload.success && payload.filePath) {
+    pending.resolve({ success: true, filePath: payload.filePath, fileName: payload.fileName });
+  } else {
+    pending.resolve({
+      success: false,
+      error: payload.error || message.error || 'Native operation failed',
+    });
+  }
+  return true;
+}

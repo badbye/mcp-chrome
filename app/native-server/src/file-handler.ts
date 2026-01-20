@@ -22,7 +22,8 @@ export class FileHandler {
    * Handle file preparation request from the extension
    */
   async handleFileRequest(request: any): Promise<any> {
-    const { action, fileUrl, base64Data, fileName, filePath, traceFilePath, insightName } = request;
+    const { action, fileUrl, base64Data, fileName, filePath, traceFilePath, insightName, content } =
+      request;
 
     try {
       switch (action) {
@@ -43,6 +44,14 @@ export class FileHandler {
 
         case 'cleanupFile':
           return await this.cleanupFile(filePath);
+
+        case 'writeTempFile': {
+          if (!fileName) return { success: false, error: 'fileName is required' };
+          if (typeof content !== 'string') {
+            return { success: false, error: 'content (string) is required' };
+          }
+          return await this.writeTempFile(content, fileName);
+        }
 
         case 'analyzeTrace': {
           const targetPath = traceFilePath || filePath;
@@ -69,6 +78,53 @@ export class FileHandler {
       return {
         success: false,
         error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  /**
+   * Write string content to a temp file (caller provides filename)
+   */
+  private async writeTempFile(content: string, fileName: string): Promise<any> {
+    console.error('[native] will writeTempFile: ', {
+      fileName: fileName,
+    });
+    try {
+      const safeName = path.basename(fileName);
+      if (!safeName) {
+        return { success: false, error: 'Invalid fileName' };
+      }
+
+      if (!fs.existsSync(this.tempDir)) {
+        fs.mkdirSync(this.tempDir, { recursive: true });
+      }
+
+      const filePath = path.join(this.tempDir, safeName);
+      const startTime = Date.now();
+      fs.writeFileSync(filePath, content, 'utf8');
+
+      const stats = fs.statSync(filePath);
+      console.error('[native] writeTempFile ok', {
+        fileName: safeName,
+        filePath,
+        size: stats.size,
+        tookMs: Date.now() - startTime,
+      });
+
+      return {
+        success: true,
+        filePath,
+        fileName: safeName,
+        size: stats.size,
+      };
+    } catch (error) {
+      console.error('[native] writeTempFile failed', {
+        fileName,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return {
+        success: false,
+        error: `Failed to write temp file: ${error instanceof Error ? error.message : String(error)}`,
       };
     }
   }
