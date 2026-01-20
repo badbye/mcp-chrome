@@ -3,12 +3,14 @@ import { BaseBrowserToolExecutor } from '../base-browser';
 import { TOOL_NAMES } from 'chrome-mcp-shared';
 import { networkCaptureStartTool, networkCaptureStopTool } from './network-capture-web-request';
 import { networkDebuggerStartTool, networkDebuggerStopTool } from './network-capture-debugger';
+import { postMessageToNative } from '../../native-host';
 
 type NetworkCaptureBackend = 'webRequest' | 'debugger';
 
 interface NetworkCaptureToolParams {
   action: 'start' | 'stop';
   needResponseBody?: boolean;
+  saveRequestsToFile?: boolean;
   url?: string;
   maxCaptureTime?: number;
   inactivityTimeout?: number;
@@ -23,25 +25,99 @@ function getFirstText(result: ToolResult): string | undefined {
   return first && first.type === 'text' ? first.text : undefined;
 }
 
+function tryParseToolResultToObject(result: ToolResult): Record<string, unknown> | null {
+  const text = getFirstText(result);
+  if (typeof text !== 'string') return null;
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {}
+  return null;
+}
+
 /**
  * Decorate JSON result with additional fields
  */
 function decorateJsonResult(result: ToolResult, extra: Record<string, unknown>): ToolResult {
-  const text = getFirstText(result);
-  if (typeof text !== 'string') return result;
-
-  try {
-    const parsed = JSON.parse(text);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return {
-        ...result,
-        content: [{ type: 'text', text: JSON.stringify({ ...parsed, ...extra }) }],
-      };
-    }
-  } catch {
-    // If the underlying tool didn't return JSON, keep it as-is
+  const jsonData = tryParseToolResultToObject(result);
+  if (jsonData === null) {
+    return result;
   }
+  return {
+    ...result,
+    content: [{ type: 'text', text: JSON.stringify({ ...jsonData, ...extra }) }],
+  };
+}
+
+/**
+ * Write content to native temp file and return path
+ * Uses direct function call instead of chrome.runtime.sendMessage
+ * because sendMessage doesn't work within the same background script context.
+ */
+async function writeTempFileToNative(options: {
+  fileName: string;
+  content: string;
+}): Promise<{ success: boolean; filePath?: string; fileName?: string; error?: string }> {
+  const { fileName, content } = options;
+  const requestId = `netcap-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+  const contentBytes = new TextEncoder().encode(content).length;
+
+  console.info('[network-capture] sending native write request', {
+    requestId,
+    fileName,
+    contentBytes,
+  });
+
+  const result = await postMessageToNative({
+    type: 'file_operation',
+    requestId,
+    payload: {
+      action: 'writeTempFile',
+      fileName,
+      content,
+    },
+  });
+
+  if (result.success) {
+    console.info('[network-capture] native write success', {
+      requestId,
+      fileName,
+      contentBytes,
+      filePath: result.filePath,
+    });
+  } else {
+    console.warn('[network-capture] native write failed', {
+      requestId,
+      fileName,
+      contentBytes,
+      error: result.error,
+    });
+  }
+
   return result;
+}
+
+function buildNetworkCaptureJsonl(requests: unknown[]): string {
+  return requests
+    .map((req) =>
+      JSON.stringify({
+        // requestId: (req as any)?.requestId,
+        url: (req as any)?.url,
+        method: (req as any)?.method,
+        statusCode: (req as any)?.statusCode,
+        statusText: (req as any)?.statusText,
+        mimeType: (req as any)?.mimeType,
+        requestHeaders: (req as any)?.specificRequestHeaders,
+        responseHeaders: (req as any)?.specificResponseHeaders,
+        requestTime: (req as any)?.requestTime,
+        responseTime: (req as any)?.responseTime,
+        responseBody: (req as any)?.responseBody,
+        base64Encoded: (req as any)?.base64Encoded,
+      }),
+    )
+    .join('\n');
 }
 
 /**
@@ -116,6 +192,35 @@ class NetworkCaptureTool extends BaseBrowserToolExecutor {
     return decorateJsonResult(result, { backend, needResponseBody: wantBody });
   }
 
+  private async saveRequestsToFileResult(result: ToolResult) {
+    const jsonData = tryParseToolResultToObject(result);
+    if (jsonData === null) {
+      return result;
+    }
+    const requests = Array.isArray(jsonData?.requests) ? jsonData?.requests : [];
+    const jsonl = buildNetworkCaptureJsonl(requests);
+    console.info('[network-capture] built jsonl for native write', {
+      requestCount: requests.length,
+      jsonlBytes: new TextEncoder().encode(jsonl).length,
+    });
+    const fileName = `network-capture-${jsonData?.tabId ?? 'tab'}-${Date.now()}.jsonl`;
+    const writeRes = await writeTempFileToNative({ fileName, content: jsonl });
+
+    if (!writeRes.success || !writeRes.filePath) {
+      return createErrorResponse(writeRes.error || 'Failed to write network capture to temp file');
+    }
+    delete jsonData.requests;
+    const extra = {
+      requestsSavedInFile: writeRes.filePath,
+      hint: 'you can use the `grep` command to search for keywords in the file',
+    };
+
+    return {
+      ...result,
+      content: [{ type: 'text', text: JSON.stringify({ ...jsonData, ...extra }) }],
+    };
+  }
+
   private async handleStop(
     args: NetworkCaptureToolParams,
     debuggerActive: boolean,
@@ -148,10 +253,20 @@ class NetworkCaptureTool extends BaseBrowserToolExecutor {
       backendToStop === 'debugger' ? networkDebuggerStopTool : networkCaptureStopTool;
     const result = await delegateStop.execute();
 
-    return decorateJsonResult(result, {
+    const decorated = decorateJsonResult(result, {
       backend: backendToStop,
       needResponseBody: backendToStop === 'debugger',
+      saveRequestsToFile: args?.saveRequestsToFile,
     });
+
+    if (
+      backendToStop !== 'debugger' ||
+      args?.needResponseBody !== true ||
+      !args?.saveRequestsToFile
+    ) {
+      return decorated;
+    }
+    return await this.saveRequestsToFileResult(result);
   }
 }
 
